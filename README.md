@@ -1,6 +1,6 @@
 # EdgeVision
 
-A single-camera proof of concept for missing-cap inspection on a bottling line. The local operations console displays the inspection feed, counting gate, defect totals, latency and delivery queue. The app supports a deterministic synthetic conveyor and has a Roboflow Inference SDK adapter for video and webcams.
+A single-camera proof of concept for missing-cap inspection on a bottling line. The local operations console displays the inspection feed, counting gate, defect totals, latency and delivery queue. The app supports a deterministic synthetic conveyor and has a Roboflow Inference SDK adapter for video files, webcams and RTSP streams.
 
 ## Run the simulation
 
@@ -30,6 +30,22 @@ Webcam index 0 is accepted as `--source 0`. The image is resized to 640×360 and
 
 Baseline candidate: [Bottle Defect Detection by khanh-pham-duc](https://universe.roboflow.com/khanh-pham-duc/bottle-defect-detection-h9zou), Roboflow Universe, CC BY 4.0. No dataset images or weights are packaged. Verify terms for the chosen model artifact and runtime before distributing them.
 
-## Project evidence
+## Demo a camera outage
 
-See [benchmark evidence](BENCHMARKS.md), [architecture](ARCHITECTURE.md), [known limitations](KNOWN_ISSUES.md), and the [customer pilot brief](CUSTOMER_POC.md).
+With the dashboard pointed at a fresh database, run:
+
+```bash
+python edgevision.py --db recovery.db --demo-outage --interval .055 --retry-delay 1
+```
+
+The synthetic feed drops after the first bottle crosses, one reopen attempt
+fails, and the feed then resumes with that bottle still downstream. The
+dashboard shows the camera state and the elapsed time from the first detected
+failure to the first recovered frame. The expected totals are eight inspections
+and three missing caps. The synthetic demo does not require a Roboflow key.
+
+For a webcam, use `--source 0`. For RTSP, pass a camera URL to `--source`.
+Live sources reopen after read failure and retry at the configured interval.
+Recorded files stop at EOF. After reconnecting, the tracker requires a new
+upstream observation before counting a crossing. Product movements during an
+outage cannot be recovered from the camera feed.

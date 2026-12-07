@@ -45,11 +45,13 @@ async function refresh() {
       return row;
     }));
     get('health').textContent = [
-      p.source || 'No source', live ? 'Receiving frames' : 'No recent frames',
+      p.source || 'No source',
+      'Camera ' + (health.capture?.status ?? (live ? 'receiving frames' : 'no recent frames')),
+      health.capture?.recovery_ms == null ? '' : 'Recovered in ' + Math.round(health.capture.recovery_ms) + ' ms',
       'Inference ' + (health.inference ? health.inference.status : 'unavailable'),
       'Delivery ' + (health.delivery && Date.now()/1000-health.delivery.updated<6 ? health.delivery.status : 'worker idle'),
       'Threshold ' + (p.threshold ?? '—')
-    ].join(' · ');
+    ].filter(Boolean).join(' · ');
     ctx.fillStyle = '#09131d'; ctx.fillRect(0,0,640,360);
     if (p.image) {
       const img = new Image(); img.src = '/frame.jpg?t='+p.updated;

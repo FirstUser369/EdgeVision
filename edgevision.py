@@ -11,6 +11,8 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from capture import capture_frames
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY, created REAL NOT NULL, mode TEXT NOT NULL,
@@ -111,9 +113,9 @@ def deliver_one(db, url, token=None):
     return 'delivered'
 
 
-def record_status(db, component, status):
+def record_status(db, component, status, **details):
     with db:
-        db.execute('REPLACE INTO health VALUES (?,?)', (component, json.dumps(dict(status=status, updated=time.time()))))
+        db.execute('REPLACE INTO health VALUES (?,?)', (component, json.dumps(dict(status=status, updated=time.time(), **details))))
 
 
 def fixture_frames():
@@ -126,6 +128,42 @@ def fixture_frames():
             ]
         for _ in range(5):
             yield []
+
+
+class FixtureCapture:
+    """Provide recorded fixture detections through the capture interface."""
+    def __init__(self, frames):
+        self.frames = iter(frames)
+        self.opened = bool(frames)
+
+    def isOpened(self):
+        return self.opened
+
+    def read(self):
+        frame = next(self.frames, None)
+        return frame is not None, frame
+
+    def release(self):
+        self.opened = False
+
+
+def simulate_recovery(inspector, args):
+    fixture = list(fixture_frames())
+    # Interrupt after the first bottle has crossed. It is still visible
+    # downstream when the feed comes back.
+    sources = iter((fixture[:14], [], fixture[14:]))
+    stop = args.limit or len(fixture)
+
+    def report(status, recovery_ms):
+        record_status(inspector.db, 'capture', status, recovery_ms=recovery_ms)
+
+    report('online', None)
+    return capture_frames(
+        lambda: FixtureCapture(next(sources, [])),
+        report,
+        live=True,
+        retry_delay=args.retry_delay,
+    ), min(stop, len(fixture))
 
 
 def process_frame(inspector, detections, latency_ms, seconds, source, image_path=None):
@@ -158,16 +196,33 @@ def run(args):
         client = InferenceHTTPClient(api_url=args.inference_url, api_key=key).configure(
             InferenceConfiguration(api_key_transport='header')
         )
-        cap = cv2.VideoCapture(int(args.source) if args.source.isdecimal() else args.source)
-        if not cap.isOpened():
-            raise SystemExit('Unable to open video source.')
+        is_webcam = args.source.isdecimal()
+        live = is_webcam or args.source.lower().startswith(('rtsp://', 'rtsps://'))
+        source = int(args.source) if is_webcam else args.source
+
+        def open_capture():
+            if live and not is_webcam:
+                return cv2.VideoCapture(source, cv2.CAP_FFMPEG, [
+                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 3000,
+                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000,
+                ])
+            return cv2.VideoCapture(source)
+
+        def report_capture(status, recovery_ms):
+            record_status(db, 'capture', status, recovery_ms=recovery_ms)
+
         latest = Path(args.db).resolve().with_suffix('.jpg')
+        report_capture('connecting', None)
+        captured = capture_frames(open_capture, report_capture, live=live, retry_delay=args.retry_delay)
         try:
-            while not args.limit or frames < args.limit:
+            for frame, recovered in captured:
                 tick = time.perf_counter()
-                ok, frame = cap.read()
-                if not ok:
-                    break
+                if recovered:
+                    # Objects may have moved while the camera was offline. Require a
+                    # newly observed upstream position before recording another crossing.
+                    inspector.tracks.clear()
+                if frames == 0 and not recovered:
+                    report_capture('online', None)
                 frame = cv2.resize(frame, (640, 360))
                 infer_start = time.perf_counter()
                 try:
@@ -176,6 +231,8 @@ def run(args):
                     record_status(db, 'inference', type(exc).__name__)
                     time.sleep(1)
                     frames += 1
+                    if args.limit and frames >= args.limit:
+                        break
                     continue
                 record_status(db, 'inference', 'responding')
                 ms = (time.perf_counter() - infer_start) * 1000
@@ -185,17 +242,32 @@ def run(args):
                     staging.replace(latest)
                 count += process_frame(inspector, result['predictions'], ms, time.perf_counter() - tick, 'video', str(latest))
                 frames += 1
+                if args.limit and frames >= args.limit:
+                    break
         finally:
-            cap.release()
+            captured.close()
+            if live:
+                report_capture('stopped', None)
     else:
-        for detections in fixture_frames():
-            if args.limit and frames >= args.limit:
-                break
-            tick = time.perf_counter()
-            count += process_frame(inspector, detections, None, time.perf_counter() - tick, 'synthetic conveyor')
-            frames += 1
-            if args.interval:
-                time.sleep(args.interval)
+        if args.demo_outage:
+            captured, limit = simulate_recovery(inspector, args)
+        else:
+            captured = ((detections, False) for detections in fixture_frames())
+            limit = args.limit
+        try:
+            for detections, recovered in captured:
+                tick = time.perf_counter()
+                if recovered:
+                    inspector.tracks.clear()
+                source_name = 'synthetic outage demo' if args.demo_outage else 'synthetic conveyor'
+                count += process_frame(inspector, detections, None, time.perf_counter() - tick, source_name)
+                frames += 1
+                if args.interval:
+                    time.sleep(args.interval)
+                if limit and frames >= limit:
+                    break
+        finally:
+            captured.close()
     elapsed = time.perf_counter() - started
     print(json.dumps(dict(
         mode=inspector.mode, frames=frames, events=count, wall_seconds=round(elapsed, 3),
@@ -207,6 +279,7 @@ def run(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--demo-outage', action='store_true', help='Simulate one camera disconnect during the synthetic conveyor demo.')
     parser.add_argument('--db', default='edgevision.db')
     parser.add_argument('--source', help='Video file or webcam index. Omit for synthetic detections.')
     parser.add_argument('--model', default='khanh-pham-duc/bottle-defect-detection-h9zou-instant-1')
@@ -215,10 +288,15 @@ if __name__ == '__main__':
     parser.add_argument('--line', default='line-01')
     parser.add_argument('--gate', type=int, default=320)
     parser.add_argument('--threshold', type=float, default=.5)
+    parser.add_argument('--retry-delay', type=float, default=1.0, help='Seconds between live camera reconnect attempts.')
     parser.add_argument('--limit', type=int, default=0)
     parser.add_argument('--interval', type=float, default=0)
     parser.add_argument('--sink', help='Run only the persistent REST delivery worker.')
     args = parser.parse_args()
+    if not math.isfinite(args.retry_delay) or args.retry_delay <= 0:
+        parser.error('--retry-delay must be positive and finite.')
+    if args.demo_outage and (args.source or args.sink):
+        parser.error('--demo-outage requires simulation mode.')
     if args.sink:
         db = connect(args.db)
         while True:
