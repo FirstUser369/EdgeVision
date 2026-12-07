@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EdgeVision | Line inspection</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#0b131b;color:#e8f3f7}*{box-sizing:border-box}
+body{margin:0 auto;max-width:1250px;padding:28px}header,section,article{border:1px solid #29404f;border-radius:12px;background:#101e29;padding:18px}
+header{display:flex;align-items:center;justify-content:space-between}h1,h2,p{margin:0}h1{font-size:24px}h2{font-size:16px;margin-bottom:12px}.muted{color:#a0bbc9}
+#mode{color:#ffd096}#metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:10px;margin:14px 0}#metrics strong{display:block;font-size:26px;color:#96e8dd}main{display:grid;grid-template-columns:3fr 2fr;gap:14px}
+canvas{width:100%;display:block;background:#09131d;border-radius:6px}table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:8px;border-bottom:1px solid #243746}.reject{color:#ffb48e}#health{margin:12px 0 0;line-height:1.6}@media(max-width:760px){main{grid-template-columns:1fr}}
+</style>
+<header><div><h1>EdgeVision</h1><p class="muted">Bottle cap inspection</p></div><strong id="mode" role="status">Waiting for pipeline</strong></header>
+<div id="metrics"></div>
+<main>
+<section><h2>Inspection feed</h2><canvas id="feed" width="640" height="360" aria-label="Inspection frame with detections"></canvas><p id="health" class="muted"></p></section>
+<section><h2>Recent inspection events</h2><table><thead><tr><th>Time</th><th>Line</th><th>Outcome</th><th>Delivery</th></tr></thead><tbody id="events"></tbody></table></section>
+</main>
+<script>
+const get = id => document.getElementById(id);
+const ctx = get('feed').getContext('2d');
+function text(tag, value) {const el = document.createElement(tag); el.textContent = value; return el;}
+async function refresh() {
+  try {
+    const response = await fetch('/snapshot');
+    if (!response.ok) throw new Error('snapshot unavailable');
+    const {health, totals, events} = await response.json();
+    const p = health.pipeline || {};
+    const live = p.updated && Date.now()/1000 - p.updated < 5;
+    get('mode').textContent = p.mode === 'simulation' ? 'SIMULATION' : (p.mode ? 'ROBOFLOW INPUT' : 'WAITING');
+    const rejected = totals.rejected || 0;
+    const metrics = [
+      ['Inspected', totals.inspected], ['Missing cap', rejected],
+      ['Pass rate', totals.inspected ? ((1-rejected/totals.inspected)*100).toFixed(1)+'%' : '—'],
+      ['Queued', totals.queued || 0], ['Client latency', p.latency_ms == null ? '—' : p.latency_ms.toFixed(1)+' ms'],
+      ['Processing FPS', live && p.mode === 'roboflow' ? p.processing_fps : '—']
+    ];
+    get('metrics').replaceChildren(...metrics.map(([label,value]) => {
+      const card = document.createElement('article'); card.append(text('span',label),text('strong',value)); return card;
+    }));
+    get('events').replaceChildren(...events.map(e => {
+      const row = document.createElement('tr');
+      if (e.outcome === 'missing_cap') row.className = 'reject';
+      row.append(...[new Date(e.created*1000).toLocaleTimeString(), e.line, e.outcome.replace('_',' '), e.delivered?'Sent':'Queued'].map(v=>text('td',v)));
+      return row;
+    }));
+    get('health').textContent = [
+      p.source || 'No source', live ? 'Receiving frames' : 'No recent frames',
+      'Inference ' + (health.inference ? health.inference.status : 'unavailable'),
+      'Delivery ' + (health.delivery && Date.now()/1000-health.delivery.updated<6 ? health.delivery.status : 'worker idle'),
+      'Threshold ' + (p.threshold ?? '—')
+    ].join(' · ');
+    ctx.fillStyle = '#09131d'; ctx.fillRect(0,0,640,360);
+    if (p.image) {
+      const img = new Image(); img.src = '/frame.jpg?t='+p.updated;
+      try { await img.decode(); ctx.drawImage(img,0,0); } catch {}
+    } else {
+      ctx.fillStyle='#637c8b'; ctx.fillRect(0,236,640,32);
+    }
+    ctx.strokeStyle='#ffd096'; ctx.beginPath(); ctx.moveTo(p.gate ?? 320,0); ctx.lineTo(p.gate ?? 320,360); ctx.stroke();
+    for (const d of p.detections || []) {
+      ctx.strokeStyle=d.class === 'bottle'?'#96e8dd':'#ffb48e';
+      ctx.lineWidth=2; ctx.strokeRect(d.x-d.width/2,d.y-d.height/2,d.width,d.height);
+      ctx.fillStyle=ctx.strokeStyle; ctx.font='14px system-ui'; ctx.fillText(d.class,d.x-d.width/2,d.y-d.height/2-4);
+    }
+  } catch {
+    get('mode').textContent = 'DASHBOARD DISCONNECTED';
+  } finally {
+    setTimeout(refresh, 350);
+  }
+}
+refresh();
+</script>
